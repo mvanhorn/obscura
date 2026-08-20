@@ -673,7 +673,7 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
     let result = match name {
         "browser_navigate" => tool_navigate(args, state).await,
         "browser_snapshot" => tool_snapshot(args, state),
-        "browser_click" => tool_click(args, state),
+        "browser_click" => tool_click(args, state).await,
         "browser_fill" => tool_fill(args, state),
         "browser_type" => tool_type(args, state),
         "browser_press_key" => tool_press_key(args, state),
@@ -896,7 +896,7 @@ fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, Strin
     Ok(format!("URL: {url}\nTitle: {title}\n\n{body}{refs_summary}"))
 }
 
-fn tool_click(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+async fn tool_click(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let selector = resolve_target(args, state)?;
 
     let js = format!(
@@ -916,6 +916,10 @@ fn tool_click(args: &Value, state: &mut BrowserState) -> Result<String, String> 
         // A click can navigate or rewrite the DOM; the old ref table may
         // no longer match. Conservative: invalidate. Next snapshot rebuilds.
         state.interactive_refs.clear();
+        state.page_mut()
+            .process_pending_navigation()
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(format!("Clicked '{selector}'"))
     }
 }
@@ -1935,6 +1939,68 @@ fn tool_set_storage_state(args: &Value, state: &mut BrowserState) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_http_request(socket: &mut TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut header_end = None;
+        let mut content_length = 0;
+        loop {
+            let mut chunk = [0; 1024];
+            let read = socket.read(&mut chunk).await.expect("read fixture request");
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..read]);
+            if header_end.is_none() {
+                header_end = request
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|position| position + 4);
+                if let Some(end) = header_end {
+                    let headers = String::from_utf8_lossy(&request[..end]);
+                    content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                }
+            }
+            if header_end.is_some_and(|end| request.len() >= end + content_length) {
+                break;
+            }
+        }
+        String::from_utf8(request).expect("fixture request should be UTF-8")
+    }
+
+    async fn write_html_response(socket: &mut TcpStream, body: &str) {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        socket
+            .write_all(response.as_bytes())
+            .await
+            .expect("write fixture response");
+    }
+
+    async fn call_tool(state: &mut BrowserState, name: &str, arguments: Value) -> Value {
+        handle_tool_call(
+            json!(1),
+            &json!({ "name": name, "arguments": arguments }),
+            state,
+        )
+        .await
+        .result
+        .expect("tool call response")
+    }
 
     fn listed_tools() -> Vec<Value> {
         handle_tools_list(json!(1)).result.expect("tools/list result")
@@ -2167,5 +2233,153 @@ mod tests {
             actual,
             json!(r#"{"domChecked":true,"checkedCommitted":true,"checkTrusted":true,"selValue":"b","selectTrusted":true}"#),
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn click_submit_processes_post_navigation() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind form fixture");
+        let addr = listener.local_addr().expect("fixture address");
+        let (submitted_tx, submitted_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut initial, _) = listener.accept().await.expect("accept initial navigation");
+            let _ = read_http_request(&mut initial).await;
+            write_html_response(
+                &mut initial,
+                r#"<form method="post" action="/submitted">
+                    <input name="q">
+                    <button id="submit" type="submit">Submit</button>
+                </form>"#,
+            )
+            .await;
+
+            let (mut submitted, _) = listener.accept().await.expect("accept form submission");
+            let request = read_http_request(&mut submitted).await;
+            let _ = submitted_tx.send(request);
+            write_html_response(&mut submitted, "<html><body>submitted</body></html>").await;
+        });
+
+        let mut state = BrowserState::new(None, None, false);
+        let url = format!("http://{addr}/form");
+        let navigate = call_tool(&mut state, "browser_navigate", json!({ "url": url })).await;
+        assert!(navigate.get("isError").is_none(), "navigate failed: {navigate}");
+        let fill = call_tool(
+            &mut state,
+            "browser_fill",
+            json!({ "selector": "input[name=q]", "value": "hello" }),
+        )
+        .await;
+        assert!(fill.get("isError").is_none(), "fill failed: {fill}");
+
+        let click = call_tool(
+            &mut state,
+            "browser_click",
+            json!({ "selector": "#submit" }),
+        )
+        .await;
+        assert!(click.get("isError").is_none(), "click failed: {click}");
+
+        let request = tokio::time::timeout(std::time::Duration::from_secs(1), submitted_rx)
+            .await
+            .expect("form submission timed out")
+            .expect("fixture should receive form submission");
+        let (headers, body) = request.split_once("\r\n\r\n").expect("complete HTTP request");
+        assert!(headers.starts_with("POST /submitted HTTP/1.1"), "request was: {request}");
+        assert_eq!(body, "q=hello");
+        assert_eq!(state.page_mut().url_string(), format!("http://{addr}/submitted"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn click_submit_respects_prevent_default() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind form fixture");
+        let addr = listener.local_addr().expect("fixture address");
+        let mut server = tokio::spawn(async move {
+            let (mut initial, _) = listener.accept().await.expect("accept initial navigation");
+            let _ = read_http_request(&mut initial).await;
+            write_html_response(
+                &mut initial,
+                r#"<form method="post" action="/submitted">
+                    <input name="q" value="hello">
+                    <button id="submit" type="submit">Submit</button>
+                </form>
+                <script>document.querySelector('form').addEventListener('submit', function (event) {
+                    event.preventDefault();
+                });</script>"#,
+            )
+            .await;
+            listener.accept().await.expect("unexpected form submission");
+        });
+
+        let mut state = BrowserState::new(None, None, false);
+        let url = format!("http://{addr}/form");
+        let navigate = call_tool(&mut state, "browser_navigate", json!({ "url": url })).await;
+        assert!(navigate.get("isError").is_none(), "navigate failed: {navigate}");
+
+        let click = call_tool(
+            &mut state,
+            "browser_click",
+            json!({ "selector": "#submit" }),
+        )
+        .await;
+        assert!(click.get("isError").is_none(), "click failed: {click}");
+        assert_eq!(state.page_mut().url_string(), url);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut server)
+                .await
+                .is_err(),
+            "preventDefault should stop the submission request",
+        );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn click_submit_reports_navigation_failure() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind failing form destination");
+        let destination = listener.local_addr().expect("failing destination address");
+        let (submitted_tx, submitted_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut submitted, _) = listener.accept().await.expect("accept failing submission");
+            let request = read_http_request(&mut submitted).await;
+            let _ = submitted_tx.send(request);
+            // Drop the connection without an HTTP response so navigation fails
+            // after the fixture has proved the POST reached the network path.
+        });
+
+        let mut state = BrowserState::new(None, None, false);
+        state
+            .page_mut()
+            .navigate(&format!(
+                "data:text/html,<form method='post' action='http://{destination}/submitted'>\
+                 <input name='q' value='hello'><button id='submit' type='submit'>Submit</button></form>"
+            ))
+            .await
+            .expect("data URL form should navigate");
+
+        let click = call_tool(
+            &mut state,
+            "browser_click",
+            json!({ "selector": "#submit" }),
+        )
+        .await;
+        assert_eq!(click["isError"], true, "navigation failure should be reported: {click}");
+        assert!(
+            click["content"][0]["text"].as_str().unwrap_or_default().starts_with("Error:"),
+            "navigation failure should return MCP error content: {click}",
+        );
+        let request = tokio::time::timeout(std::time::Duration::from_secs(1), submitted_rx)
+            .await
+            .expect("failing form submission timed out")
+            .expect("fixture should receive failing form submission");
+        let (headers, body) = request.split_once("\r\n\r\n").expect("complete HTTP request");
+        assert!(headers.starts_with("POST /submitted HTTP/1.1"), "request was: {request}");
+        assert_eq!(body, "q=hello");
     }
 }
